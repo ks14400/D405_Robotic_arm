@@ -10,9 +10,29 @@ Keep it simple: reuse existing ROS 2 packages and write only thin glue code for 
 
 ## Current state (update as the repo grows)
 
-Greenfield: this file is currently the only thing in the repo. The layout under
-"Planned repo layout" does not exist yet — create packages there as milestones are reached,
-and replace this section with real build/test commands once the first package lands.
+Pre-ROS phase: perception is being developed on a Windows machine with the camera on a
+desk; no ROS packages exist yet (create them under `src/` as milestones are reached).
+What works today:
+
+- `tools/plate_localizer.py` — pure-CV SBS plate localizer (no ROS, no ML): depth-slice
+  coarse detection above a RANSAC-fitted table plane, fixed-size gradient alignment,
+  sub-pixel edge refinement, ray-plane metric measurement, multi-plate target selection
+  (nearest to expected position), size sanity gate (reject, never guess). Verified live
+  on an Unchained Labs vial rack: ~0.2–1 mm size error, correct yaw/center, ~10 fps.
+  This file is the future ROS node's core — keep it ROS-free.
+- `tools/web_stream.py` — browser live view at http://localhost:8080 (run:
+  `python tools/web_stream.py`): localizer overlay + color + depth MJPEG streams,
+  `/pose` JSON (latest localizer result), snapshot capture of raw color + 16-bit depth
+  into `data/captures/` (git-ignored). Note: when started as a Claude Code background
+  task it gets killed under system memory pressure — run it in a separate terminal.
+- `tools/check_camera.py` — ROS-free device check/preview. Portable RealSense exes are
+  git-ignored; re-download from github.com/realsenseai/librealsense releases.
+- `hardware/` — the user's SolidWorks mount (Part9 + cam_mount asm, 15° bend, ISO
+  50-4-M6) and bracket spec. The mount is modeled in the arm repo (Ks_FR, branch
+  `d405-camera-mount`): URDF macro, TCP shift, collision SRDF — not yet sim-validated.
+
+Camera: D405 serial 262122272710, fw 5.15.1.55, color intrinsics fx=652.19 fy=651.12
+ppx=631.58 ppy=348.80 @1280x720, depth scale 1e-4 m.
 
 ## Hardware
 
