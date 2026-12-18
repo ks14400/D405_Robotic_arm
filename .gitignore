@@ -1,0 +1,12 @@
+# captured images / recordings for offline testing (per CLAUDE.md: git-ignored)
+data/
+
+# portable RealSense binaries (download from github.com/realsenseai/librealsense releases)
+tools/*.exe
+
+# python
+__pycache__/
+*.pyc
+
+# SolidWorks lock files
+~$*
