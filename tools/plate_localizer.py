@@ -119,17 +119,16 @@ def _table_plane(pts):
     return n, d
 
 
-def _depth_slice_candidates(depth_raw, depth_scale, intr, spec):
-    """Coarse plate candidates from height slices above the table plane.
+def _height_field(depth_raw, depth_scale, intr):
+    """Table plane + per-pixel height above it, on the downsampled grid.
 
-    Returns a list of dicts: rect (full-res minAreaRect), z (median plate-top
-    depth in m), err (coarse size error in mm). Empty list if depth is too
-    sparse or no table plane is found.
+    Returns dict(x, y, z, height, plane) or None when depth is too sparse
+    or no dominant plane exists. height is -1 on invalid pixels.
     """
     z_ds = depth_raw[::DS, ::DS].astype(np.float32) * depth_scale
     valid = (z_ds > DEPTH_RANGE_M[0]) & (z_ds < DEPTH_RANGE_M[1] + 0.3)
     if valid.mean() < 0.25:
-        return []
+        return None
     h_ds, w_ds = z_ds.shape
     us, vs = np.meshgrid(np.arange(w_ds, dtype=np.float32) * DS,
                          np.arange(h_ds, dtype=np.float32) * DS)
@@ -138,11 +137,21 @@ def _depth_slice_candidates(depth_raw, depth_scale, intr, spec):
     pts = np.stack([x[valid], y[valid], z_ds[valid]], axis=1)
     plane = _table_plane(pts)
     if plane is None:
-        return []
+        return None
     n, d = plane
     height = d - (x * n[0] + y * n[1] + z_ds * n[2])    # m above the table
     height[~valid] = -1.0
+    return {"x": x, "y": y, "z": z_ds, "height": height, "plane": plane}
 
+
+def _depth_slice_candidates(hf, intr, spec):
+    """Coarse plate candidates from height slices above the table plane.
+
+    Returns a list of dicts: rect (full-res minAreaRect), z (median plate-top
+    depth in m), err (coarse size error in mm).
+    """
+    (n, d) = hf["plane"]
+    height, z_ds = hf["height"], hf["z"]
     f = 0.5 * (intr.fx + intr.fy)
     cands = []
     for h0 in SLICE_MM:
@@ -184,6 +193,176 @@ def _depth_slice_candidates(depth_raw, depth_scale, intr, spec):
                for k in kept):
             kept.append(c)
     return kept[:5]
+
+
+def _cap_grid_plate(hf, intr, spec):
+    """Rack pose from the vial caps, for racks whose tall vials hide the
+    plate outline (e.g. 20 ml vials).
+
+    Finds disc-shaped cap tops in height slices (union over slices, deduped,
+    topmost wins — tilted racks spread cap tops over a few mm), then uses
+    the one property every SBS rack layout has, staggered ones included:
+    the cap pattern is 180-deg symmetric about the plate centre. Pair
+    midpoints vote for the symmetry centre; that centre IS the plate
+    centre, and the pattern's principal axis is the plate's long axis.
+    Sanity gate: >= 6 caps with mirror partners, pairing residual small,
+    pattern extent inside the footprint. Sizes reported are the nominal
+    footprint. Returns None when no such pattern exists.
+    """
+    n, d = hf["plane"]
+    height, z_ds = hf["height"], hf["z"]
+    f = 0.5 * (intr.fx + intr.fy)
+
+    all_caps = []   # (px, p3), deduped union across slices
+    for h0 in np.arange(120.0, 39.0, -4.0):
+        mask = (np.abs(height - h0 / 1000.0) < 0.004).astype(np.uint8)
+        if int(mask.sum()) < 80:
+            continue
+        # neighbouring caps touch at this resolution; erode to split them
+        mask = cv2.erode(mask, np.ones((3, 3), np.uint8))
+        ncomp, labels, stats, cents = cv2.connectedComponentsWithStats(mask, 8)
+        caps = []
+        for i in range(1, ncomp):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < 15:
+                continue
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if not (0.7 <= bw / bh <= 1.43):
+                continue
+            if area / (bw * bh) < 0.55:          # roughly disc-shaped
+                continue
+            ys, xs = np.nonzero(labels == i)
+            z_med = float(np.median(z_ds[ys, xs]))
+            if not (DEPTH_RANGE_M[0] <= z_med <= DEPTH_RANGE_M[1]):
+                continue
+            mmpp = z_med * 1000.0 / f * DS
+            # +2 px compensates the splitting erosion
+            diam = (2.0 * math.sqrt(area / math.pi) + 2.0) * mmpp
+            if not (16.0 <= diam <= 44.0):
+                continue
+            u_px, v_px = float(cents[i][0]) * DS, float(cents[i][1]) * DS
+            p3 = np.array([(u_px - intr.ppx) / intr.fx * z_med,
+                           (v_px - intr.ppy) / intr.fy * z_med, z_med])
+            caps.append(((u_px, v_px), p3, float(h0)))
+        for c in caps:
+            if all(np.linalg.norm(c[1] - k[1]) > 0.015 for k in all_caps):
+                all_caps.append(c)
+    if len(all_caps) < 6:
+        return None
+    caps = all_caps
+    h_cap = float(np.median([c[2] for c in caps]))
+
+    # 2D coordinates in the table plane (mm)
+    n = np.asarray(n, np.float64)
+    e1 = np.cross(n, [0.0, 0.0, 1.0])
+    if np.linalg.norm(e1) < 1e-6:
+        e1 = np.array([1.0, 0.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    pts3 = np.array([c[1] for c in caps])
+    q = np.stack([pts3 @ e1, pts3 @ e2], axis=1) * 1000.0
+
+    # Vote for the 180-deg symmetry centre with pair midpoints, then keep
+    # the caps whose mirror partner exists. The centre is the plate centre.
+    m = len(q)
+    mids = np.array([(q[i] + q[j]) / 2.0
+                     for i in range(m) for j in range(i + 1, m)])
+    votes = (np.linalg.norm(mids[:, None, :] - mids[None, :, :], axis=2)
+             < 5.0).sum(axis=1)
+    seed = mids[int(votes.argmax())]
+    centre = mids[np.linalg.norm(mids - seed, axis=1) < 5.0].mean(axis=0)
+    mirrored = 2.0 * centre - q
+    dist = np.linalg.norm(q[:, None, :] - mirrored[None, :, :], axis=2)
+    partner = dist.argmin(axis=1)
+    res = dist[np.arange(m), partner]
+    paired = (res < 8.0) & (partner != np.arange(m))
+    if paired.sum() < 6:
+        return None
+    qp = q[paired]
+    cq = qp.mean(axis=0)             # plate centre, plane coords (mm)
+    rms = float(np.sqrt((res[paired] ** 2).mean()))
+    qc2 = qp - cq
+    _, _, vt = np.linalg.svd(qc2, full_matrices=False)
+    a2 = vt[0]                       # plate long axis
+    b2 = np.array([-a2[1], a2[0]])
+    t_span = float((qc2 @ a2).max() - (qc2 @ a2).min())
+    s_span = float((qc2 @ b2).max() - (qc2 @ b2).min())
+    if not (55.0 <= t_span <= spec.length_mm - 8.0):
+        return None
+    if not (18.0 <= s_span <= spec.width_mm - 10.0):
+        return None
+
+    # plate-top height: modal height inside the footprint, below the caps
+    q1g = (hf["x"] * e1[0] + hf["y"] * e1[1] + z_ds * e1[2]) * 1000.0
+    q2g = (hf["x"] * e2[0] + hf["y"] * e2[1] + z_ds * e2[2]) * 1000.0
+    lt = (q1g - cq[0]) * a2[0] + (q2g - cq[1]) * a2[1]
+    ls = (q1g - cq[0]) * b2[0] + (q2g - cq[1]) * b2[1]
+    inrect = ((np.abs(lt) < spec.length_mm / 2 - 6)
+              & (np.abs(ls) < spec.width_mm / 2 - 6)
+              & (height > 0.004) & (height < (h_cap - 8.0) / 1000.0))
+    h_plate = None
+    hv = height[inrect] * 1000.0
+    if len(hv) > 150:
+        hist, edges = np.histogram(hv, bins=np.arange(4.0, h_cap - 7.9, 2.0))
+        if hist.size and hist.max() > 100:
+            k = int(hist.argmax())
+            h_plate = float(0.5 * (edges[k] + edges[k + 1]))
+    h_ref = h_plate if h_plate is not None else h_cap
+
+    def on_plane(q1, q2, h_mm):
+        return (e1 * (q1 / 1000.0) + e2 * (q2 / 1000.0)
+                + n * (d - h_mm / 1000.0))
+
+    center3 = on_plane(cq[0], cq[1], h_ref)
+    hl, hw = spec.length_mm / 2.0, spec.width_mm / 2.0
+    # corner order: sides 0-1 and 2-3 are the LONG pair (matches pair_a)
+    corner_q = [cq - a2 * hl - b2 * hw, cq + a2 * hl - b2 * hw,
+                cq + a2 * hl + b2 * hw, cq - a2 * hl + b2 * hw]
+    corners3d = np.array([on_plane(p[0], p[1], h_ref) for p in corner_q])
+
+    def project(p):
+        return [float(p[0] / p[2] * intr.fx + intr.ppx),
+                float(p[1] / p[2] * intr.fy + intr.ppy)]
+
+    corners = np.array([project(p) for p in corners3d], np.float32)
+    center_px = corners.mean(axis=0)
+    v = (corners[1] - corners[0]) + (corners[2] - corners[3])
+    yaw = math.degrees(math.atan2(float(v[1]), float(v[0])))
+    yaw = (yaw + 90.0) % 180.0 - 90.0
+
+    contacts_3d = [center3 - (corners3d[3] - corners3d[0]) / 2.0,
+                   center3 + (corners3d[3] - corners3d[0]) / 2.0]
+    contacts_px = [(corners[0] + corners[1]) / 2.0,
+                   (corners[3] + corners[2]) / 2.0]
+    grip_width = float(np.linalg.norm(contacts_3d[1] - contacts_3d[0])
+                       * 1000.0)
+
+    return {
+        "found": True,
+        "reason": "ok (cap grid)",
+        "corners": [[float(a_), float(b_)] for a_, b_ in corners],
+        "center_px": [float(center_px[0]), float(center_px[1])],
+        "center_xyz_m": [float(center3[0]), float(center3[1]),
+                         float(center3[2])],
+        "yaw_deg": float(yaw),
+        "size_mm": [spec.length_mm, spec.width_mm],   # nominal, not measured
+        "depth_source": "cap_grid",
+        "caps_px": [[float(c[0][0]), float(c[0][1])] for c in caps],
+        "checks": {"size_ok": True, "n_caps": int(paired.sum()),
+                   "sym_rms_mm": rms, "cap_height_mm": h_cap,
+                   "plate_height_mm": h_plate},
+        "grasp": {
+            "center_px": [float(center_px[0]), float(center_px[1])],
+            "center_xyz_m": [float(center3[0]), float(center3[1]),
+                             float(center3[2])],
+            "contacts_px": [[float(p[0]), float(p[1])] for p in contacts_px],
+            "contacts_xyz_m": [[float(x_) for x_ in p] for p in contacts_3d],
+            "grip_width_mm": grip_width,
+            "finger_axis_deg": float((yaw + 180.0) % 180.0 - 90.0),
+            "approach": "top-down, normal to plate plane",
+        },
+    }
 
 
 def _intersect(l1, l2, fallback):
@@ -344,7 +523,7 @@ def _measure_on_plane(corners_px, intr, n, d, h0_mm):
     sides = np.linalg.norm(np.roll(pts, -1, axis=0) - pts, axis=1) * 1000.0
     pair_a = float(0.5 * (sides[0] + sides[2]))
     pair_b = float(0.5 * (sides[1] + sides[3]))
-    return pair_a, pair_b, pts.mean(axis=0)
+    return pair_a, pair_b, pts.mean(axis=0), pts
 
 
 def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
@@ -366,9 +545,10 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
 
     # Coarse candidates: depth slices first (clutter-proof, color-blind),
     # then RGB contours (for clear plates where depth is too sparse).
-    cands = [dict(c, src="depth_slice")
-             for c in _depth_slice_candidates(depth_raw, depth_scale,
-                                              intr, spec)]
+    hf = _height_field(depth_raw, depth_scale, intr)
+    cands = ([dict(c, src="depth_slice")
+              for c in _depth_slice_candidates(hf, intr, spec)]
+             if hf is not None else [])
     if not cands:
         cands = [{"rect": r, "z": None, "src": "rgb_contour"}
                  for r in _candidate_rects(gray)[:3]]
@@ -391,7 +571,7 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
                 fail = {"found": False, "reason": "degenerate plane geometry",
                         "corners": corners.tolist()}
                 continue
-            pair_a, pair_b, center3d = meas
+            pair_a, pair_b, center3d, corners3d = meas
             z = float(center3d[2])
             zsrc = "plane_ray"
             x, y = float(center3d[0]), float(center3d[1])
@@ -411,6 +591,9 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
             center_px = corners.mean(axis=0)
             x = (float(center_px[0]) - intr.ppx) / intr.fx * z
             y = (float(center_px[1]) - intr.ppy) / intr.fy * z
+            corners3d = np.stack([(corners[:, 0] - intr.ppx) / intr.fx * z,
+                                  (corners[:, 1] - intr.ppy) / intr.fy * z,
+                                  np.full(4, z)], axis=1)
 
         if not (DEPTH_RANGE_M[0] <= z <= DEPTH_RANGE_M[1]):
             fail = {"found": False, "reason": f"depth {z:.3f} m out of range",
@@ -435,6 +618,23 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
             continue
         center_px = corners.mean(axis=0)
 
+        # Grasp pose, derived (not searched): the AG-145 fingers close across
+        # the two LONG faces, centred. Contacts = long-side midpoints; TCP
+        # target = plate centre; finger travel axis = the short axis.
+        if pair_a >= pair_b:
+            long_sides = ((0, 1), (2, 3))   # sides 0/2 are the long pair
+        else:
+            long_sides = ((1, 2), (3, 0))
+        contacts_px = [(corners[i] + corners[j]) / 2.0 for i, j in long_sides]
+        contacts_3d = [(corners3d[i] + corners3d[j]) / 2.0
+                       for i, j in long_sides]
+        grip_width = float(np.linalg.norm(contacts_3d[0] - contacts_3d[1])
+                           * 1000.0)
+        fa = math.degrees(math.atan2(
+            float(contacts_px[1][1] - contacts_px[0][1]),
+            float(contacts_px[1][0] - contacts_px[0][0])))
+        fa = (fa + 90.0) % 180.0 - 90.0
+
         plate = {
             "found": True,
             "reason": "ok",
@@ -447,12 +647,30 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
             "checks": {"size_ok": True,
                        "err_long_mm": float(err_l),
                        "err_short_mm": float(err_w)},
+            "grasp": {
+                "center_px": [float(center_px[0]), float(center_px[1])],
+                "center_xyz_m": [x, y, z],
+                "contacts_px": [[float(p[0]), float(p[1])]
+                                for p in contacts_px],
+                "contacts_xyz_m": [[float(v) for v in p]
+                                   for p in contacts_3d],
+                "grip_width_mm": grip_width,
+                "finger_axis_deg": float(fa),
+                "approach": "top-down, normal to plate plane",
+            },
         }
         # the same physical plate can reach here via two coarse candidates
         if all(math.hypot(plate["center_px"][0] - p["center_px"][0],
                           plate["center_px"][1] - p["center_px"][1]) > 30
                for p in plates):
             plates.append(plate)
+
+    # No visible plate outline: try the vial-cap grid (tall vials, e.g. 20 ml,
+    # hide the plate edges but their caps give the rack pose).
+    if not plates and hf is not None:
+        rack = _cap_grid_plate(hf, intr, spec)
+        if rack is not None:
+            plates.append(rack)
 
     if not plates:
         out = fail
@@ -508,6 +726,36 @@ def draw_overlay(color_bgr, result):
                    int(round(c[1] + 70 * math.sin(yaw))))
             cv2.arrowedLine(img, ci, tip, colr, 2, cv2.LINE_AA, tipLength=0.25)
 
+    # cap-grid path: mark each detected vial cap
+    for c in result.get("caps_px", []):
+        cv2.circle(img, (int(round(c[0])), int(round(c[1]))), 12,
+                   (200, 200, 120), 1, cv2.LINE_AA)
+
+    # grasp pose for the target plate: finger pads, travel axis, TCP point
+    g = result.get("grasp")
+    if ok and g:
+        colg = (0, 215, 255)  # BGR amber
+        c0 = np.array(g["contacts_px"][0], np.float32)
+        c1 = np.array(g["contacts_px"][1], np.float32)
+        gc = (c0 + c1) / 2.0
+        axis = c1 - c0
+        span = float(np.linalg.norm(axis))
+        if span > 2.0:
+            u = axis / span                      # finger travel direction
+            t = np.array([-u[1], u[0]])          # pad lies along the long face
+            pad = 0.20 * span
+            for c in (c0, c1):
+                p1 = np.rint(c - t * pad).astype(int)
+                p2 = np.rint(c + t * pad).astype(int)
+                cv2.line(img, tuple(p1), tuple(p2), colg, 4, cv2.LINE_AA)
+            cv2.line(img, tuple(np.rint(c0).astype(int)),
+                     tuple(np.rint(c1).astype(int)), colg, 1, cv2.LINE_AA)
+            cv2.circle(img, tuple(np.rint(gc).astype(int)), 6, colg, -1,
+                       cv2.LINE_AA)
+            cv2.putText(img, "grasp", tuple(np.rint(c0 + t * (pad + 6))
+                                            .astype(int)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, colg, 1, cv2.LINE_AA)
+
     if ok:
         x, y, z = result["center_xyz_m"]
         length, width = result["size_mm"]
@@ -519,6 +767,12 @@ def draw_overlay(color_bgr, result):
             f"x={x*1000:+.1f}  y={y*1000:+.1f}  z={z*1000:.1f} mm   "
             f"yaw={result['yaw_deg']:+.1f} deg   {result.get('ms', 0):.0f} ms",
         ]
+        if result.get("grasp"):
+            gr = result["grasp"]
+            lines.append(
+                f"GRASP grip={gr['grip_width_mm']:.1f} mm   "
+                f"finger axis={gr['finger_axis_deg']:+.1f} deg   "
+                f"TCP=plate centre, approach top-down")
         bg = (40, 120, 40)
     else:
         lines = [f"NO PLATE: {result.get('reason', '?')}   "

@@ -73,7 +73,8 @@ setInterval(() => fetch('/pose').then(r => r.json()).then(p => {
       `y=${(p.center_xyz_m[1]*1000).toFixed(1)} ` +
       `z=${(p.center_xyz_m[2]*1000).toFixed(1)}   ` +
       `yaw ${p.yaw_deg.toFixed(1)}°   ${p.ms.toFixed(0)} ms (${p.depth_source})` +
-      (p.n_plates > 1 ? `   TARGET of ${p.n_plates} plates in view` : '');
+      (p.n_plates > 1 ? `   TARGET of ${p.n_plates} plates in view` : '') +
+      (p.grasp ? `   grip ${p.grasp.grip_width_mm.toFixed(1)} mm` : '');
     el.style.color = '#7cc77c';
   } else {
     el.textContent = 'no plate: ' + (p.reason || '…');
