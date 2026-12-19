@@ -14,12 +14,22 @@ Pre-ROS phase: perception is being developed on a Windows machine with the camer
 desk; no ROS packages exist yet (create them under `src/` as milestones are reached).
 What works today:
 
-- `tools/plate_localizer.py` — pure-CV SBS plate localizer (no ROS, no ML): depth-slice
-  coarse detection above a RANSAC-fitted table plane, fixed-size gradient alignment,
-  sub-pixel edge refinement, ray-plane metric measurement, multi-plate target selection
-  (nearest to expected position), size sanity gate (reject, never guess). Verified live
-  on an Unchained Labs vial rack: ~0.2–1 mm size error, correct yaw/center, ~10 fps.
-  This file is the future ROS node's core — keep it ROS-free.
+- `src/fv_perception/fv_perception/plate_localizer.py` — pure-CV SBS plate localizer
+  (no ROS, no ML): depth-slice coarse detection above a RANSAC-fitted table plane,
+  fixed-size gradient alignment, sub-pixel edge refinement, ray-plane metric
+  measurement, cap-symmetry path for tall vial racks (20 ml), multi-plate target
+  selection (nearest to expected position), derived grasp pose, size sanity gate
+  (reject, never guess). Verified live on sd + 20 ml racks: ~0.2–1 mm size error,
+  correct yaw/center, ~10 fps. Keep it ROS-free; `tools/plate_localizer.py` is a
+  compatibility shim so desk tools import it unchanged.
+- `src/fv_perception/` — ament_python ROS 2 package: `plate_localizer_node.py`
+  (dry-run only: publishes plate/grasp PoseStamped + RViz markers + JSON status in
+  the camera frame, never commands motion), launch file, README with topics/params.
+  Written on Windows, not yet built on the robot PC (no ROS here) — frame math is
+  unit-tested, colcon build + live topics are the robot-PC agent's job.
+- `calibration/charuco_a4.pdf` — print-ready hand-eye board (ChArUco 7x5, square
+  30 mm, marker 22 mm, DICT_5X5_100; detection round-trip verified). Generator:
+  `tools/make_charuco_board.py`; usage + print checks in `calibration/README.md`.
 - `tools/web_stream.py` — browser live view at http://localhost:8080 (run:
   `python tools/web_stream.py`): localizer overlay + color + depth MJPEG streams,
   `/pose` JSON (latest localizer result), snapshot capture of raw color + 16-bit depth
