@@ -1,0 +1,46 @@
+{
+ "date": "2026-12-25",
+ "method": "OpenCV calibrateHandEye, eye-in-hand",
+ "board": "7x5 ChArUco 30/22mm DICT_5X5_100 (calibration/charuco_a4.pdf)",
+ "poses": 17,
+ "solution_frame": "T_wrist3_link__from__camera_color_optical_frame",
+ "consensus": "PARK (HORAUD/DANIILIDIS within 0.8mm; TSAI outlier rejected)",
+ "self_consistency_mm": {
+  "std": [
+   0.5,
+   0.3,
+   0.4
+  ],
+  "range": [
+   1.5,
+   1.0,
+   1.5
+  ]
+ },
+ "PARK": {
+  "R": [
+   [
+    -0.9997797750198616,
+    0.00311052197500461,
+    -0.020753942138247005
+   ],
+   [
+    0.002284338016595599,
+    -0.9669473666349617,
+    -0.2549658250776685
+   ],
+   [
+    -0.020861046499651665,
+    -0.25495708425292585,
+    0.9667273151867521
+   ]
+  ],
+  "t": [
+   0.008544017431610993,
+   0.07537431099529975,
+   0.13819100621212066
+  ]
+ },
+ "static_tf_cmd": "ros2 run tf2_ros static_transform_publisher --x 0.008538 --y 0.075362 --z 0.138198 --qx 0.425971 --qy 0.437473 --qz 0.567292 --qw -0.552581 --frame-id wrist3_link --child-frame-id camera_link",
+ "note": "publish wrist3_link->camera_link (composes with driver's internal camera_link->optical extrinsics). Replaces CAD-nominal d405 transform. Re-run after any bracket/camera disturbance."
+}

@@ -49,6 +49,10 @@ MIN_AREA_PX = 4000            # ignore small blobs
 ASPECT_RANGE = (1.20, 1.85)   # SBS is 1.494; wide to tolerate perspective skew
 RECT_FILL_MIN = 0.70          # contour area / minAreaRect area
 EDGE_SEARCH_PX = 10           # +/- search along the edge normal
+EDGE_INNER_FRAC = 0.40        # prefer innermost edge >= this frac of row max
+                              # (skirt fix: oblique views reveal the plate's
+                              # outer wall beyond the top rim; argmax snapped
+                              # to it and fattened the far side)
 MIN_EDGE_POINTS = 10          # per side, else keep the coarse corner
 MIN_EDGE_GRAD = 25.0          # reject weak gradient peaks
 DEPTH_RANGE_M = (0.07, 0.60)  # D405 ideal range
@@ -421,6 +425,14 @@ def _fit_fixed_rect(mag, rect0, size_px):
                               np.arange(-14, 15, 2.0), np.arange(-14, 15, 2.0))
         cx1, cy1 = score_grid((cx1, cy1), a0,
                               np.arange(-2, 2.1, 0.5), np.arange(-2, 2.1, 0.5))
+        # Stay anchored to the DEPTH-derived candidate: a parallel off-plate
+        # boundary (pocket/holder edge) can out-score the true rim ~20px
+        # away and make the fit flip between two attractors frame-to-frame
+        # (+-9mm bimodal centre jitter, hardware 2026-12-25). Depth cannot
+        # see RGB boundaries, so its centre referees; gradients only
+        # fine-tune within this radius.
+        cx1 = float(np.clip(cx1, cx - 7.0, cx + 7.0))
+        cy1 = float(np.clip(cy1, cy - 7.0, cy + 7.0))
         # rotation
         angs = a0 + np.arange(-5.0, 5.01, 0.5)
         scs = []
@@ -451,9 +463,24 @@ def _refine_corners(mag, rect, search_px=EDGE_SEARCH_PX):
         xi = np.clip(np.rint(pts[..., 0]).astype(int), 0, w - 1)
         yi = np.clip(np.rint(pts[..., 1]).astype(int), 0, h - 1)
         prof = mag[yi, xi]                                     # 36 x K
-        k = prof.argmax(axis=1)
+        # Innermost-prominent edge selection (not argmax): walk from the
+        # plate's inside outward, take the first edge that reaches
+        # EDGE_INNER_FRAC of that row's max. Picks the TOP RIM over the
+        # outer skirt silhouette that parallax reveals on far sides
+        # (one-sided +4..6mm fat short edge, hardware 2026-12-25).
+        ctr = np.asarray(rect[0], np.float32)
+        outward = 1.0 if float((base.mean(axis=0) - ctr) @ n) >= 0 else -1.0
+        order = np.argsort(outward * offs)              # inside -> outside
+        prof_o = prof[:, order]
+        row_max = prof_o.max(axis=1, keepdims=True)
+        prominent = prof_o >= np.maximum(row_max * EDGE_INNER_FRAC,
+                                         float(MIN_EDGE_GRAD))
+        first = prominent.argmax(axis=1)                # first hit, in->out
+        k = order[first]
+        has_edge = prominent.any(axis=1)
         rows = np.arange(len(k))
-        use = (k > 0) & (k < len(offs) - 1) & (prof[rows, k] > MIN_EDGE_GRAD)
+        use = (has_edge & (k > 0) & (k < len(offs) - 1)
+               & (prof[rows, k] > MIN_EDGE_GRAD))
         if use.sum() < MIN_EDGE_POINTS:
             lines.append(None)
             continue
@@ -566,14 +593,24 @@ def localize_plate(color_bgr, depth_raw, depth_scale, intr: Intrinsics,
             mmpp = cand["z"] * 1000.0 / f
             size_px = (spec.length_mm / mmpp, spec.width_mm / mmpp)
             rect = _fit_fixed_rect(mag, cand["rect"], size_px)
+            # Pose (centre/yaw/grasp) comes from the SPEC-SIZE fit: a
+            # fixed-size rectangle cannot be fattened by a parallel
+            # off-plate edge (a holder boundary next to one short side
+            # pulled the free fit ~3mm and made it flap frame-to-frame,
+            # hardware 2026-12-25). The free per-side refinement is kept
+            # ONLY as the size diagnostic / acceptance gate.
+            corners_fx = cv2.boxPoints(rect).astype(np.float32)
             corners = _refine_corners(mag, rect, search_px=4)
             n, d = cand["plane"]
-            meas = _measure_on_plane(corners, intr, n, d, cand["h0_mm"])
-            if meas is None:
+            meas_sz = _measure_on_plane(corners, intr, n, d, cand["h0_mm"])
+            meas_fx = _measure_on_plane(corners_fx, intr, n, d, cand["h0_mm"])
+            if meas_sz is None or meas_fx is None:
                 fail = {"found": False, "reason": "degenerate plane geometry",
                         "corners": corners.tolist()}
                 continue
-            pair_a, pair_b, center3d, corners3d = meas
+            pair_a, pair_b = meas_sz[0], meas_sz[1]
+            _, _, center3d, corners3d = meas_fx
+            corners = corners_fx  # pose outputs use the spec-size corners
             z = float(center3d[2])
             zsrc = "plane_ray"
             x, y = float(center3d[0]), float(center3d[1])
