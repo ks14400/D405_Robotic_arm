@@ -24,6 +24,8 @@ setup(
         "console_scripts": [
             "plate_localizer_node = "
             "fv_perception.plate_localizer_node:main",
+            "nest_tracker_node = "
+            "fv_perception.nest_tracker_node:main",
         ],
     },
 )
