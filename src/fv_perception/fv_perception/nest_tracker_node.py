@@ -60,7 +60,12 @@ class NestTracker(Node):
         self.last = now
         img = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, 3)
         gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-        corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dict)
+        prm = cv2.aruco.DetectorParameters_create()
+        # markers sit on dark glossy tape: the candidate quad locks onto
+        # the white paper edge -> reads as inverted polarity (2026-12-25)
+        prm.detectInvertedMarker = True
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dict,
+                                                  parameters=prm)
         out = {"found": False, "markers": {}, "frame_id": m.header.frame_id}
         if ids is not None:
             for c, mid in zip(corners, ids.ravel()):
